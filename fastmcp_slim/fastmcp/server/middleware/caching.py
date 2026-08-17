@@ -31,7 +31,7 @@ from fastmcp.resources.base import (
     ResourceContent,
     ResourceResult,
 )
-from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.dependencies import get_access_token, get_http_headers
 from fastmcp.server.middleware.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools.base import InputRequiredToolResult, Tool, ToolResult
 from fastmcp.utilities.logging import get_logger
@@ -248,6 +248,9 @@ class ResponseCachingMiddleware(Middleware):
       by per-component authorization (e.g. `auth=require_scopes(...)`) cannot
       leak across users with different permissions. Unauthenticated callers
       (including STDIO) share a single anonymous partition.
+    - List entries are additionally partitioned by the caller's `Accept` header,
+      so a listing negotiated for one representation is never served to a client
+      that asked for another. Callers with no `Accept` header share a partition.
     """
 
     def __init__(
@@ -353,7 +356,7 @@ class ResponseCachingMiddleware(Middleware):
         if self._list_tools_settings.get("enabled") is False:
             return await call_next(context)
 
-        cache_key: str = _get_auth_partition_key()
+        cache_key: str = _make_list_cache_key()
 
         # an empty list is a cached result, not a miss: `get` returns None when the key is
         # absent, so testing truthiness would re-list on every request for any caller whose
@@ -386,7 +389,7 @@ class ResponseCachingMiddleware(Middleware):
         if self._list_resources_settings.get("enabled") is False:
             return await call_next(context)
 
-        cache_key: str = _get_auth_partition_key()
+        cache_key: str = _make_list_cache_key()
 
         # an empty list is a cached result, not a miss (see on_list_tools)
         cached_value = await self._list_resources_cache.get(key=cache_key)
@@ -419,7 +422,7 @@ class ResponseCachingMiddleware(Middleware):
         if self._list_prompts_settings.get("enabled") is False:
             return await call_next(context)
 
-        cache_key: str = _get_auth_partition_key()
+        cache_key: str = _make_list_cache_key()
 
         # an empty list is a cached result, not a miss (see on_list_tools)
         cached_value = await self._list_prompts_cache.get(key=cache_key)
@@ -647,6 +650,70 @@ def _get_auth_partition_key() -> str:
     if token is None:
         return ANONYMOUS_AUTH_KEY
     return _hash_cache_key(token.token)
+
+
+def _canonical_media_range(media_range: str) -> str:
+    """Normalize one comma-separated entry of an Accept header.
+
+    Media types and parameter names are case-insensitive; parameter values and
+    `q` weights are preserved as written, since they can decide which
+    representation the caller ends up with.
+    """
+
+    media_type, *params = media_range.split(";")
+    parts = [media_type.strip().lower()]
+    for param in params:
+        name, sep, value = param.partition("=")
+        parts.append(f"{name.strip().lower()}{sep}{value.strip()}")
+    return ";".join(parts)
+
+
+def _canonicalize_accept(accept: str) -> str:
+    """Reduce an Accept header to a canonical form for cache partitioning.
+
+    An Accept header negotiates on the *set* of media ranges the caller will
+    take: preference is carried by `q`, not by position, so listing the same
+    ranges in a different order or a different case asks for the same thing.
+    Normalizing that away lets those callers share one cache entry instead of
+    each getting an entry keyed to its own spelling. Anything that could change
+    the negotiated representation is left alone — fragmenting the cache only
+    costs a re-list, while conflating two representations is the bug.
+    """
+
+    ranges = {
+        canonical
+        for media_range in accept.split(",")
+        if (canonical := _canonical_media_range(media_range))
+    }
+    return ",".join(sorted(ranges))
+
+
+def _get_representation_partition_key() -> str:
+    """Return the representation the current caller negotiated for.
+
+    A list response can be shaped by what the caller said it accepts, and the
+    caching middleware sits above whatever does that shaping, so it cannot tell
+    a re-negotiated listing from the one it already stored. Keying on the Accept
+    header keeps a listing built for one representation from answering a caller
+    that asked for another. Callers with no Accept header — STDIO among them —
+    share a single partition.
+    """
+
+    return _canonicalize_accept(get_http_headers(include={"accept"}).get("accept", ""))
+
+
+def _make_list_cache_key() -> str:
+    """Make a cache key for a list operation.
+
+    Partitions by access token, so a view filtered by per-component
+    authorization cannot leak across users, and by negotiated representation, so
+    a listing shaped for one client's Accept header is not served to a client
+    that asked for something else.
+    """
+
+    return _hash_cache_key(
+        f"{_get_auth_partition_key()}:{_get_representation_partition_key()}"
+    )
 
 
 def _make_call_tool_cache_key(

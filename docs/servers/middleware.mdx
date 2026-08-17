@@ -484,7 +484,9 @@ mcp.add_middleware(ResponseCachingMiddleware(
 See [Storage Backends](/servers/storage-backends) for complete options.
 
 <Note>
-Cache keys are based on the operation name and arguments only — they do not include user or session identity. If your tools return user-specific data derived from auth context (e.g., headers or session state) rather than from the request arguments, you should either disable caching for those tools or ensure user identity is part of the tool arguments.
+Cache keys are based on the operation name, the arguments, and the caller's access token, so a view filtered by per-component authorization is never served to a user with different permissions. List operations are additionally partitioned by the caller's `Accept` header, so a listing shaped by content negotiation is not replayed to a client that asked for another representation.
+
+No other request state is part of the key. If a tool returns data derived from session state or from request headers other than `Accept` rather than from its arguments, either disable caching for that tool or make the distinguishing value one of its arguments.
 </Note>
 
 ### Rate Limiting
