@@ -123,3 +123,120 @@ class TestNotificationAPI:
             recording_message_handler.assert_notification_sent(
                 "notifications/prompts/list_changed", times=1
             )
+
+
+class TestServerVisibilityNotifications:
+    """Test notifications from server-level `enable()` / `disable()`.
+
+    These APIs are synchronous, so a change made during a request is delivered
+    when the request's context unwinds - still on that request's own stream.
+    """
+
+    async def test_disable_notifies_affected_list(
+        self,
+        recording_message_handler: RecordingMessageHandler,
+    ):
+        """A server-level disable during a request notifies the caller."""
+        server = FastMCP(name="VisibilityNotificationServer")
+
+        @server.tool
+        def secret() -> str:
+            return "secret"
+
+        @server.tool
+        def hide_secret() -> str:
+            """Hide the secret tool for everyone."""
+            server.disable(names={"secret"}, components={"tool"})
+            return "hidden"
+
+        async with Client(server, message_handler=recording_message_handler) as client:
+            recording_message_handler.reset()
+            await client.call_tool("hide_secret", {})
+
+            recording_message_handler.assert_notification_sent(
+                "notifications/tools/list_changed", times=1
+            )
+            recording_message_handler.assert_notification_not_sent(
+                "notifications/resources/list_changed"
+            )
+            recording_message_handler.assert_notification_not_sent(
+                "notifications/prompts/list_changed"
+            )
+
+            tools = await client.list_tools()
+            assert {tool.name for tool in tools} == {"hide_secret"}
+
+    async def test_enable_notifies_affected_list(
+        self,
+        recording_message_handler: RecordingMessageHandler,
+    ):
+        """A server-level enable during a request notifies the caller."""
+        server = FastMCP(name="VisibilityNotificationServer")
+
+        @server.tool
+        def secret() -> str:
+            return "secret"
+
+        @server.tool
+        def reveal_secret() -> str:
+            """Reveal the secret tool for everyone."""
+            server.enable(names={"secret"}, components={"tool"})
+            return "revealed"
+
+        server.disable(names={"secret"}, components={"tool"})
+
+        async with Client(server, message_handler=recording_message_handler) as client:
+            recording_message_handler.reset()
+            await client.call_tool("reveal_secret", {})
+
+            recording_message_handler.assert_notification_sent(
+                "notifications/tools/list_changed", times=1
+            )
+
+            tools = await client.list_tools()
+            assert {tool.name for tool in tools} == {"reveal_secret", "secret"}
+
+    async def test_disable_without_component_types_notifies_every_list(
+        self,
+        recording_message_handler: RecordingMessageHandler,
+    ):
+        """Without a component hint, every list is assumed to have changed."""
+        server = FastMCP(name="VisibilityNotificationServer")
+
+        @server.tool
+        def hide_internals() -> str:
+            server.disable(tags={"internal"})
+            return "hidden"
+
+        async with Client(server, message_handler=recording_message_handler) as client:
+            recording_message_handler.reset()
+            await client.call_tool("hide_internals", {})
+
+            recording_message_handler.assert_notification_sent(
+                "notifications/tools/list_changed", times=1
+            )
+            recording_message_handler.assert_notification_sent(
+                "notifications/resources/list_changed", times=1
+            )
+            recording_message_handler.assert_notification_sent(
+                "notifications/prompts/list_changed", times=1
+            )
+
+    async def test_disable_outside_a_request_sends_nothing(
+        self,
+        recording_message_handler: RecordingMessageHandler,
+    ):
+        """Visibility changes made outside a request have no session to notify."""
+        server = FastMCP(name="VisibilityNotificationServer")
+
+        @server.tool
+        def secret() -> str:
+            return "secret"
+
+        async with Client(server, message_handler=recording_message_handler) as client:
+            recording_message_handler.reset()
+            server.disable(names={"secret"}, components={"tool"})
+
+            tools = await client.list_tools()
+            assert not tools
+            assert not recording_message_handler.get_notifications()

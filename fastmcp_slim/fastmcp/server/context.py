@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 import weakref
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Literal, cast, overload
 
+import anyio
 import mcp_types
 from mcp import LoggingLevel, ServerSession
 from mcp.server.context import ServerRequestContext
@@ -219,6 +220,8 @@ class Context:
         # in both modes — only the transport differs (task store vs wire params).
         self._task_input_responses: mcp_types.InputResponses | None = None
         self._task_request_state: str | None = None
+        # Notifications queued by sync code (see `_queue_notifications`)
+        self._pending_notifications: list[mcp_types.ServerNotification] = []
 
     @property
     def is_background_task(self) -> bool:
@@ -294,6 +297,8 @@ class Context:
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
         """Exit the context manager and reset the most recent token."""
         from fastmcp.server.dependencies import _current_server
+
+        await self._flush_notifications()
 
         if hasattr(self, "_shared_context"):
             await self._shared_context.__aexit__(exc_type, exc_val, exc_tb)
@@ -900,6 +905,32 @@ class Context:
         await self.session.send_notification(
             notification, related_request_id=self.request_id
         )
+
+    def _queue_notifications(
+        self, notifications: Sequence[mcp_types.ServerNotification]
+    ) -> None:
+        """Queue notifications for delivery when this context unwinds.
+
+        For sync callers such as server-level `enable()`/`disable()`, which
+        change what the client can see but cannot await a send themselves.
+
+        Args:
+            notifications: MCP notification instances to send.
+        """
+        self._pending_notifications.extend(notifications)
+
+    async def _flush_notifications(self) -> None:
+        """Send and clear any notifications queued during this context."""
+        pending, self._pending_notifications = self._pending_notifications, []
+        if self.request_context is None:
+            return
+        for notification in pending:
+            try:
+                await self.send_notification(notification)
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                logger.debug(
+                    "Client went away before %s could be sent", notification.method
+                )
 
     async def close_sse_stream(self) -> None:
         """Close the current response stream to trigger client reconnection.

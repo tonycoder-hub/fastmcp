@@ -8,7 +8,7 @@ Final filtering happens at the Provider level.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import mcp_types
@@ -316,6 +316,50 @@ async def get_visibility_rules(context: Context) -> list[dict[str, Any]]:
     return await context.get_state("_visibility_rules") or []
 
 
+def _list_changed_notifications(
+    components: Collection[Literal["tool", "resource", "template", "prompt"]] | None,
+) -> list[mcp_types.ServerNotification]:
+    """Build the list-changed notifications for the affected component types.
+
+    Args:
+        components: Hint about which component types changed. None means all
+            types (safe default).
+
+    Note: MCP has no separate template notification - templates use
+    ResourceListChangedNotification.
+    """
+    notifications: list[mcp_types.ServerNotification] = []
+    if components is None or "tool" in components:
+        notifications.append(mcp_types.ToolListChangedNotification())
+    if components is None or "resource" in components or "template" in components:
+        notifications.append(mcp_types.ResourceListChangedNotification())
+    if components is None or "prompt" in components:
+        notifications.append(mcp_types.PromptListChangedNotification())
+    return notifications
+
+
+def queue_list_changed_notifications(
+    components: Collection[Literal["tool", "resource", "template", "prompt"]] | None,
+) -> None:
+    """Queue list-changed notifications on the context handling this request.
+
+    Server-level `enable()`/`disable()` are synchronous and so cannot await a
+    send. The context flushes the queue as it unwinds, which is still inside
+    the request that made the change - the only channel a sessionless
+    connection has. Outside a request there is no session to notify, so this
+    is a no-op.
+
+    Args:
+        components: Hint about which component types changed. None means all.
+    """
+    from fastmcp.server.context import _current_context
+
+    context = _current_context.get()
+    if context is None:
+        return
+    context._queue_notifications(_list_changed_notifications(components))
+
+
 async def save_visibility_rules(
     context: Context,
     rules: list[dict[str, Any]],
@@ -333,14 +377,8 @@ async def save_visibility_rules(
     """
     await context.set_state("_visibility_rules", rules)
 
-    # Send notifications based on components hint
-    # Note: MCP has no separate template notification - templates use ResourceListChangedNotification
-    if components is None or "tool" in components:
-        await context.send_notification(mcp_types.ToolListChangedNotification())
-    if components is None or "resource" in components or "template" in components:
-        await context.send_notification(mcp_types.ResourceListChangedNotification())
-    if components is None or "prompt" in components:
-        await context.send_notification(mcp_types.PromptListChangedNotification())
+    for notification in _list_changed_notifications(components):
+        await context.send_notification(notification)
 
 
 def create_visibility_transforms(rules: list[dict[str, Any]]) -> list[Visibility]:

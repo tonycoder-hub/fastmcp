@@ -421,20 +421,17 @@ For full documentation on the Context object and all its capabilities, see the [
 
 <VersionBadge version="2.9.1" />
 
-FastMCP automatically sends `notifications/prompts/list_changed` notifications to connected clients when prompts are added, enabled, or disabled. This allows clients to stay up-to-date with the current prompt set without manually polling for changes.
+FastMCP automatically sends `notifications/prompts/list_changed` to a client when you enable or disable prompts while handling that client's request. This allows clients to stay up-to-date with the current prompt set without manually polling for changes.
 
 ```python
-@mcp.prompt
-def example_prompt() -> str:
-    return "Hello!"
-
-# These operations trigger notifications:
-mcp.add_prompt(example_prompt)               # Sends prompts/list_changed notification
-mcp.disable(names={"example_prompt"})  # Sends prompts/list_changed notification
-mcp.enable(names={"example_prompt"})   # Sends prompts/list_changed notification
+@mcp.tool
+def toggle_example() -> str:
+    mcp.disable(names={"example_prompt"})  # Sends prompts/list_changed notification
+    mcp.enable(names={"example_prompt"})   # Sends prompts/list_changed notification
+    return "toggled"
 ```
 
-Notifications are only sent when these operations occur within an active MCP request context (e.g., when called from within a tool or other MCP operation). Operations performed during server initialization do not trigger notifications.
+Notifications are only sent when these operations occur within an active MCP request context (e.g., when called from within a tool or other MCP operation), and they go to that request's client. Operations performed during server initialization do not trigger notifications, and neither does adding a prompt — send `PromptListChangedNotification` with [`ctx.send_notification`](/servers/context) if a client needs to know about those.
 
 Clients can handle these notifications using a [message handler](/clients/notifications) to automatically refresh their prompt lists or update their interfaces.
 

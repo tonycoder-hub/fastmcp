@@ -35,7 +35,10 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from typing_extensions import Self
 
-from fastmcp.server.transforms.visibility import Visibility
+from fastmcp.server.transforms.visibility import (
+    Visibility,
+    queue_list_changed_notifications,
+)
 from fastmcp.utilities.async_utils import gather
 from fastmcp.utilities.components import FastMCPComponent
 from fastmcp.utilities.versions import VersionSpec, version_sort_key
@@ -590,6 +593,10 @@ class Provider:
         With only=True, switches to allowlist mode - first disables everything,
         then enables matching components.
 
+        The client whose request triggers the change is notified that the
+        affected lists changed. A call made outside a request - during server
+        setup, for instance - has no session to notify.
+
         Args:
             names: Component names or URIs to enable.
             keys: Component keys to enable (e.g., {"tool:my_tool@v1"}).
@@ -617,6 +624,9 @@ class Provider:
             )
         )
 
+        # Allowlist mode disables everything first, so every list changes
+        queue_list_changed_notifications(None if only else components or None)
+
         return self
 
     def disable(
@@ -634,6 +644,10 @@ class Provider:
         Adds a visibility transform that marks matching components as disabled.
         Components can be re-enabled by calling enable() with matching criteria
         (the later transform wins).
+
+        The client whose request triggers the change is notified that the
+        affected lists changed. A call made outside a request - during server
+        setup, for instance - has no session to notify.
 
         Args:
             names: Component names or URIs to disable.
@@ -656,4 +670,5 @@ class Provider:
                 tags=set(tags) if tags else None,
             )
         )
+        queue_list_changed_notifications(components or None)
         return self

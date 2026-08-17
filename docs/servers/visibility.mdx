@@ -454,16 +454,19 @@ Sessions start seeing only the activation tools. Calling `activate_finance` reve
 
 ## Client Notifications
 
-When visibility state changes, FastMCP automatically notifies connected clients. Clients supporting the MCP notification protocol receive `list_changed` events and can refresh their component lists.
-
-This happens automatically. You don't need to trigger notifications manually.
+When you change visibility while handling a request, FastMCP notifies that request's client so it can refresh its component lists. Only the lists that could have changed are announced: `components` narrows the notifications, and omitting it announces all of them.
 
 ```python
-# This automatically notifies clients
-mcp.disable(tags={"maintenance"})
+@mcp.tool
+def enter_maintenance() -> str:
+    """Hide the tools that shouldn't run during maintenance."""
+    mcp.disable(tags={"maintenance"}, components={"tool"})
+    return "Maintenance mode enabled"
 
-# Clients receive: tools/list_changed, resources/list_changed, etc.
+# The calling client receives: tools/list_changed
 ```
+
+Visibility changes made outside a request — during server setup, for example — have no session to notify, so nothing is sent. Other clients that are already connected are not notified either; they see the change the next time they list components.
 
 ## Filtering Logic
 

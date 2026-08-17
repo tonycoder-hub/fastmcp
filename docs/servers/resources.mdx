@@ -361,20 +361,17 @@ Use these when the content is static or sourced directly from a file/URL, bypass
 
 <VersionBadge version="2.9.1" />
 
-FastMCP automatically sends `notifications/resources/list_changed` notifications to connected clients when resources or templates are added, enabled, or disabled. This allows clients to stay up-to-date with the current resource set without manually polling for changes.
+FastMCP automatically sends `notifications/resources/list_changed` to a client when you enable or disable resources or templates while handling that client's request. This allows clients to stay up-to-date with the current resource set without manually polling for changes.
 
 ```python
-@mcp.resource("data://example")
-def example_resource() -> str:
-    return "Hello!"
-
-# These operations trigger notifications:
-mcp.add_resource(example_resource)                   # Sends resources/list_changed notification
-mcp.disable(names={"data://example"})  # Sends resources/list_changed notification
-mcp.enable(names={"data://example"})   # Sends resources/list_changed notification
+@mcp.tool
+def toggle_example() -> str:
+    mcp.disable(names={"data://example"})  # Sends resources/list_changed notification
+    mcp.enable(names={"data://example"})   # Sends resources/list_changed notification
+    return "toggled"
 ```
 
-Notifications are only sent when these operations occur within an active MCP request context (e.g., when called from within a tool or other MCP operation). Operations performed during server initialization do not trigger notifications.
+Notifications are only sent when these operations occur within an active MCP request context (e.g., when called from within a tool or other MCP operation), and they go to that request's client. Operations performed during server initialization do not trigger notifications, and neither does adding a resource — send `ResourceListChangedNotification` with [`ctx.send_notification`](/servers/context) if a client needs to know about those.
 
 Clients can handle these notifications using a [message handler](/clients/notifications) to automatically refresh their resource lists or update their interfaces.
 
