@@ -1335,6 +1335,198 @@ class TestUpstreamTokenStorageTTL:
         assert refresh_meta is not None
 
 
+class TestNonPositiveUpstreamExpiresIn:
+    """Tests for non-positive upstream `expires_in` (issue #4848).
+
+    Some IdPs send `expires_in: 0` to mean "no lifetime information", the same
+    sentinel Keycloak uses for `refresh_expires_in` on offline tokens. A
+    non-positive lifetime can't be used as a storage TTL — it reached the store
+    and raised `InvalidTTLError`, turning `/token` into a 500 after the
+    authorization code had already been consumed — so it must be treated as
+    absent and fall through to the configured or default fallback.
+    """
+
+    @pytest.fixture
+    def jwt_verifier(self):
+        verifier = Mock(spec=TokenVerifier)
+        verifier.required_scopes = ["read", "write"]
+        verifier.verify_token = AsyncMock(return_value=None)
+        return verifier
+
+    def _make_proxy(self, jwt_verifier, **kwargs):
+        proxy = OAuthProxy(
+            upstream_authorization_endpoint="https://idp.example.com/authorize",
+            upstream_token_endpoint="https://idp.example.com/token",
+            upstream_client_id="test-client",
+            upstream_client_secret="test-secret",
+            token_verifier=jwt_verifier,
+            base_url="https://proxy.example.com",
+            jwt_signing_key="test-secret-key",
+            client_storage=MemoryStore(),
+            **kwargs,
+        )
+        proxy.set_mcp_path("/mcp")
+        return proxy
+
+    async def _exchange(self, proxy, **idp_token_overrides):
+        client = OAuthClientInformationFull(
+            client_id="test-client",
+            client_secret="test-secret",
+            redirect_uris=[AnyUrl("http://localhost:12345/callback")],
+        )
+        await proxy.register_client(client)
+
+        idp_tokens = {
+            "access_token": "upstream-access",
+            "refresh_token": "upstream-refresh",
+            "token_type": "Bearer",
+            **idp_token_overrides,
+        }
+        # Allow callers to drop a default key by overriding it with None
+        # (e.g. refresh_token=None to simulate a provider that issues none).
+        idp_tokens = {k: v for k, v in idp_tokens.items() if v is not None}
+        client_code = ClientCode(
+            code="zero-expiry-code",
+            client_id="test-client",
+            redirect_uri="http://localhost:12345/callback",
+            code_challenge="test-challenge",
+            code_challenge_method="S256",
+            scopes=["read", "write"],
+            idp_tokens=idp_tokens,
+            expires_at=time.time() + 300,
+            created_at=time.time(),
+        )
+        await proxy._code_store.put(key=client_code.code, value=client_code)
+
+        return client, await proxy.exchange_authorization_code(
+            client=client,
+            authorization_code=AuthorizationCode(
+                code=client_code.code,
+                scopes=["read", "write"],
+                expires_at=time.time() + 300,
+                client_id="test-client",
+                code_challenge="test-challenge",
+                redirect_uri=AnyUrl("http://localhost:12345/callback"),
+                redirect_uri_provided_explicitly=True,
+            ),
+        )
+
+    @pytest.mark.parametrize("expires_in", [0, -5])
+    async def test_exchange_falls_back_to_default(self, jwt_verifier, expires_in):
+        """A non-positive upstream expiry behaves as if upstream sent none."""
+        proxy = self._make_proxy(jwt_verifier)
+
+        _, result = await self._exchange(proxy, expires_in=expires_in)
+
+        assert result.expires_in == DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS
+
+        # The FastMCP token must resolve to the stored upstream token, which
+        # means neither the JTI mapping nor the upstream token set was written
+        # with a non-positive TTL.
+        access_jti = proxy.jwt_issuer.verify_token(result.access_token)["jti"]
+        jti_mapping = await proxy._jti_mapping_store.get(key=access_jti)
+        assert jti_mapping is not None
+        stored = await proxy._upstream_token_store.get(
+            key=jti_mapping.upstream_token_id
+        )
+        assert stored is not None
+        assert stored.expires_at == pytest.approx(
+            time.time() + DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS, abs=5
+        )
+
+    async def test_exchange_uses_configured_fallback(self, jwt_verifier):
+        """A configured fallback wins over the smart default, as when absent."""
+        one_day = 60 * 60 * 24
+        proxy = self._make_proxy(
+            jwt_verifier, fallback_access_token_expiry_seconds=one_day
+        )
+
+        _, result = await self._exchange(proxy, expires_in=0)
+
+        assert result.expires_in == one_day
+
+    async def test_exchange_without_refresh_token_falls_back(self, jwt_verifier):
+        """Without a refresh token the no-refresh default applies."""
+        proxy = self._make_proxy(jwt_verifier)
+
+        _, result = await self._exchange(proxy, expires_in=0, refresh_token=None)
+
+        assert result.expires_in == DEFAULT_ACCESS_TOKEN_EXPIRY_NO_REFRESH_SECONDS
+
+    async def test_refresh_exchange_falls_back_to_default(self, jwt_verifier):
+        """The refresh grant applies the same fallback as the initial exchange."""
+        proxy = self._make_proxy(jwt_verifier)
+
+        client, result = await self._exchange(proxy, expires_in=3600)
+        assert result.refresh_token is not None
+
+        mock_oauth_client = AsyncMock()
+        mock_oauth_client.refresh_token = AsyncMock(
+            return_value={
+                "access_token": "refreshed-upstream-access",
+                "token_type": "Bearer",
+                "expires_in": 0,
+                "refresh_token": "upstream-refresh",
+                "scope": "read write",
+            }
+        )
+
+        with patch.object(
+            proxy, "_create_upstream_oauth_client", return_value=mock_oauth_client
+        ):
+            refreshed = await proxy.exchange_refresh_token(
+                client=client,
+                refresh_token=RefreshToken(
+                    token=result.refresh_token,
+                    client_id="test-client",
+                    scopes=["read", "write"],
+                ),
+                scopes=["read", "write"],
+            )
+
+        assert refreshed.expires_in == DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS
+
+    async def test_transparent_refresh_falls_back_to_default(self, jwt_verifier):
+        """Transparent refresh must not record an already-expired upstream token.
+
+        Trusting `expires_in: 0` here would mark the freshly refreshed token as
+        expired, so every subsequent request would refresh again.
+        """
+        proxy = self._make_proxy(jwt_verifier)
+
+        upstream_token_set = UpstreamTokenSet(
+            upstream_token_id="upstream-tok-id",
+            access_token="expired-upstream-access",
+            refresh_token="upstream-refresh",
+            refresh_token_expires_at=time.time() + 86400,
+            expires_at=time.time() - 60,
+            token_type="Bearer",
+            scope="read write",
+            client_id="test-client",
+            created_at=time.time() - 3600,
+        )
+
+        mock_oauth_client = AsyncMock()
+        mock_oauth_client.refresh_token = AsyncMock(
+            return_value={
+                "access_token": "refreshed-upstream-access",
+                "token_type": "Bearer",
+                "expires_in": 0,
+                "refresh_token": "upstream-refresh",
+                "scope": "read write",
+            }
+        )
+
+        with patch.object(
+            proxy, "_create_upstream_oauth_client", return_value=mock_oauth_client
+        ):
+            refreshed = await proxy._try_transparent_refresh(upstream_token_set)
+
+        assert refreshed.expires_at == pytest.approx(
+            time.time() + DEFAULT_ACCESS_TOKEN_EXPIRY_SECONDS, abs=5
+        )
+
+
 class TestTransparentUpstreamRefresh:
     """Tests for transparent upstream token refresh in load_access_token.
 

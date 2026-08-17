@@ -320,7 +320,8 @@ class OIDCProxy(OAuthProxy):
             extra_token_params: Additional parameters to forward to the upstream token endpoint.
                 Useful for provider-specific parameters during token exchange.
             fallback_access_token_expiry_seconds: Expiry time to use when upstream provider
-                doesn't return `expires_in` in the token response. If not set, uses smart
+                doesn't return a usable `expires_in` in the token response (omitted, or a
+                non-positive sentinel value). If not set, uses smart
                 defaults: 1 hour if a refresh token is available (since we can refresh),
                 or 1 year if no refresh token (for API-key-style tokens like GitHub OAuth Apps).
             fallback_refresh_token_expiry_seconds: Expiry time to use when upstream provider

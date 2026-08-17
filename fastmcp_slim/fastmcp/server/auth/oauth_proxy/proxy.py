@@ -174,6 +174,20 @@ class _ApplicationTypeRegistrationHandler:
 _ID_JAG_GRANT_MARKER = "id_jag"
 
 
+def _upstream_expires_in(token_response: dict[str, Any]) -> int | None:
+    """Upstream access token lifetime in seconds, or None if unusable.
+
+    Some IdPs send `expires_in: 0` (occasionally a negative value) to mean "no
+    lifetime information", mirroring the `refresh_expires_in: 0` convention
+    Keycloak uses for offline tokens. A non-positive lifetime is not a valid
+    storage TTL, so it is treated as absent and the caller applies its fallback.
+    """
+    if "expires_in" not in token_response:
+        return None
+    expires_in = int(token_response["expires_in"])
+    return expires_in if expires_in > 0 else None
+
+
 def _assertion_granted_scopes(claims: dict[str, Any]) -> list[str]:
     """Scopes granted by an ID-JAG, from its `scope` or `scp` claim."""
     scope = claims.get("scope")
@@ -411,7 +425,8 @@ class OAuthProxy(OAuthProvider, ConsentMixin):
                 This allows organizations with their own CSP policies to override or disable
                 the built-in CSP directives.
             fallback_access_token_expiry_seconds: Expiry time to use when upstream provider
-                doesn't return `expires_in` in the token response. If not set, uses smart
+                doesn't return a usable `expires_in` in the token response (omitted, or a
+                non-positive sentinel value). If not set, uses smart
                 defaults: 1 hour if a refresh token is available (since we can refresh),
                 or 1 year if no refresh token (for API-key-style tokens like GitHub OAuth Apps).
                 Set explicitly to override these defaults.
@@ -1347,12 +1362,12 @@ class OAuthProxy(OAuthProvider, ConsentMixin):
         )
 
         # Calculate token expiry times
-        # If upstream provides expires_in, use it. Otherwise use fallback based on:
+        # If upstream provides a usable expires_in, use it. Otherwise fall back on:
         # - User-provided fallback if set
         # - 1 hour if refresh token available (can refresh when expired)
         # - 1 year if no refresh token (likely API-key-style token like GitHub OAuth Apps)
-        if "expires_in" in idp_tokens:
-            expires_in = int(idp_tokens["expires_in"])
+        if (upstream_expires_in := _upstream_expires_in(idp_tokens)) is not None:
+            expires_in = upstream_expires_in
             logger.debug(
                 "Access token TTL: %d seconds (from IdP expires_in)", expires_in
             )
@@ -1831,8 +1846,8 @@ class OAuthProxy(OAuthProvider, ConsentMixin):
         # Update stored upstream token
         # In refresh flow, we know there's a refresh token, so default to 1 hour
         # (user override still applies if set)
-        if "expires_in" in token_response:
-            new_expires_in = int(token_response["expires_in"])
+        if (upstream_expires_in := _upstream_expires_in(token_response)) is not None:
+            new_expires_in = upstream_expires_in
             logger.debug(
                 "Refreshed access token TTL: %d seconds (from IdP expires_in)",
                 new_expires_in,
@@ -2075,8 +2090,8 @@ class OAuthProxy(OAuthProvider, ConsentMixin):
         )
 
         # Calculate new expiry
-        if "expires_in" in token_response:
-            new_expires_in = int(token_response["expires_in"])
+        if (upstream_expires_in := _upstream_expires_in(token_response)) is not None:
+            new_expires_in = upstream_expires_in
         elif self._fallback_access_token_expiry_seconds is not None:
             new_expires_in = self._fallback_access_token_expiry_seconds
         else:
